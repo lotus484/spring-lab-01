@@ -3,6 +3,7 @@ package kz.iitu.springlab.config;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
+import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.core.userdetails.UserDetailsService;
@@ -34,6 +35,9 @@ public class SecurityConfig {
         http
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/", "/login", "/css/**", "/js/**").permitAll()
+                        // Lab 13, task 4 only: load-test target. REMOVE before merging lab13.
+                        .requestMatchers(HttpMethod.GET, "/api/slow").permitAll()
+                        .requestMatchers("/actuator/health", "/actuator/caches/**").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.GET, "/books/**").hasAnyRole("USER", "ADMIN")
                         .requestMatchers("/books/**").hasRole("ADMIN")
                         .requestMatchers("/admin/**").hasRole("ADMIN")
@@ -43,6 +47,9 @@ public class SecurityConfig {
                         .requestMatchers("/method/**").authenticated()
                         .anyRequest().denyAll()
                 )
+                // REST API under /api/** is called with HTTP Basic from curl, so no CSRF token there
+                .csrf(csrf -> csrf.ignoringRequestMatchers("/api/**"))
+                .httpBasic(Customizer.withDefaults())
                 .formLogin(form -> form.permitAll())
                 .logout(logout -> logout
                         .logoutSuccessUrl("/?logout")
