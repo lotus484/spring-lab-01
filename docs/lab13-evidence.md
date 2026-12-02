@@ -3,7 +3,8 @@
 **Variant 6** · cache: `CatalogueService.search` in **Redis** · @Async: **loan receipt PDF** ·
 @Scheduled: **reservation expiry, fixedDelay 60 s** · load test: **200 ms delay · Tomcat pool 20 · concurrency 150**
 
-Load generator: `oha` (the same for every run). Machine: _fill in (CPU, cores, OS)_.
+Load generator: `oha` (the same for every run). Measured on GitHub Actions (`.github/workflows/lab13.yml`, run #1):
+ubuntu-latest, **4 cores** (AMD EPYC 7763), Java 21 (Temurin), Redis 7 as a service container.
 
 ## Task 1 — cache (Redis)
 
@@ -21,6 +22,16 @@ docker exec -it <redis-container> redis-cli KEYS "catalogue*"
 docker exec -it <redis-container> redis-cli TTL "catalogue::java"           # ≤ 600 s
 ```
 
+Measured (run #1):
+
+| Step | `select` statements logged |
+|---|---|
+| 1st `search?q=java` | 1 |
+| 2nd identical search | **0** (served from Redis) |
+| after `PUT /books/2` | 1 (entry evicted, fresh title returned) |
+
+`redis-cli KEYS "catalogue*"` → `catalogue::java`; `redis-cli TTL catalogue::java` → `600` s.
+
 Every write path (`create`, `update`, `delete`) evicts with `allEntries = true`: the key is the
 search query, so one changed book can appear in many cached result lists. The cached value is
 `List<BookDto>` (a `Serializable` record), never the `Book` entity.
@@ -34,8 +45,8 @@ curl -u user:user123 -X POST -w "%{time_total}\n" "http://localhost:8080/api/loa
 
 | Call | time_total, s | Thread in controller | Thread in `renderReceipt` |
 |---|---|---|---|
-| Through the proxy (`/api/loans`) | | http-nio-8080-exec-… | async-… |
-| Self-invocation (`/api/loans/self-invocation`) | ≈ 2.0 | http-nio-8080-exec-… | **the same** http-nio thread |
+| Through the proxy (`/api/loans`) | **0.090** | http-nio-8080-exec-10 | **async-1** |
+| Self-invocation (`/api/loans/self-invocation`) | **2.086** | http-nio-8080-exec-2 | **http-nio-8080-exec-2** (same thread) |
 
 Self-invocation: `this.renderReceipt()` calls the real object, not the Spring proxy, so the
 `@Async` advice never runs and the request thread does the 2-second work itself.
@@ -44,7 +55,14 @@ Self-invocation: `this.renderReceipt()` calls the real object, not the Spring pr
 
 `ReservationExpiryJob.expireReservations()` — `fixedDelay = 60 s` (touches the database, so the
 next run starts 60 s after the previous one *finishes*). Log line: `N reservations expired (thread sched-1)`.
-The seed data has two already-expired reservations, so the first run reports 2, later runs 0.
+The seed data has two already-expired reservations. Measured log:
+
+```
+20:43:52 [sched-1] ReservationExpiryJob : 2 reservations expired (thread sched-1)
+20:44:52 [sched-1] ReservationExpiryJob : 0 reservations expired (thread sched-1)
+```
+
+The two runs are 60.004 s apart — fixedDelay 60 s.
 
 ## Task 4 — ceiling (Little's law), computed before measuring
 
@@ -70,24 +88,31 @@ oha -n 500  -c 50  http://localhost:8081/blocking-fixed ; oha -n 2000 -c 150 htt
 
 | Configuration | Concurrency | req/s | p50, ms | p99, ms | Errors |
 |---|---|---|---|---|---|
-| MVC, platform threads (pool of 20) | 150 | | | | |
-| MVC, virtual threads | 150 | | | | |
-| WebFlux, Mono.delay | 150 | | | | |
-| WebFlux, Thread.sleep on the event loop | 150 | | | | |
-| WebFlux, sleep on boundedElastic | 150 | | | | |
+| MVC, platform threads (pool of 20) | 150 | 99.2 | 1614 | 2021 | 0 |
+| MVC, virtual threads | 150 | 694.0 | 202 | 271 | 0 |
+| WebFlux, Mono.delay | 150 | 702.5 | 201 | 268 | 0 |
+| WebFlux, Thread.sleep on the event loop | 150 | 19.9 | 2808 | 99 486 | 0 |
+| WebFlux, sleep on boundedElastic | 150 | 191.9 | 800 | 1002 | 0 |
 
-Event-loop threads on this machine (= CPU cores): ___ → predicted `/blocking` ceiling = cores / 0.2 s = ___ req/s.
-boundedElastic cap = 10 × cores = ___ threads → predicted ceiling = ___ / 0.2 s = ___ req/s.
+All runs: `oha -n 2000 -c 150` after a `-n 500 -c 50` warm-up, 2000/2000 responses 200.
+Thread field: platform `http-nio-8080-exec-2`; virtual `VirtualThread[#44,tomcat-handler-1]/runnable@ForkJoinPool-1-worker-2`;
+`/slow` `parallel-2`; `/blocking` `reactor-http-epoll-1`; `/blocking-fixed` `boundedElastic-1`. Startup log: `Netty started on port 8081`.
+
+Event-loop threads on this machine (= CPU cores): **4** → predicted `/blocking` ceiling = 4 / 0.2 s = **20 req/s** (measured 19.9).
+boundedElastic cap = 10 × cores = **40** threads → predicted ceiling = 40 / 0.2 s = **200 req/s** (measured 191.9).
 
 ## Explanation (Little's law)
 
-1. With platform threads the pool of 20 is the bottleneck: 20 threads each held for 200 ms give at most 100 req/s, and the measured ___ req/s is just below that because of request overhead and warm-up.
-2. Because 150 clients share 20 workers, most requests wait in Tomcat's queue, which is why p50 is about 1.5 s rather than 200 ms.
-3. Virtual threads remove the 20-thread cap, so all 150 requests sleep at once and throughput rises towards 150 / 0.2 = 750 req/s, with p50 close to the 200 ms delay.
-4. `Mono.delay` behaves like virtual threads — no thread waits, a timer completes the response — so it also approaches 750 req/s; while `/blocking` holds one of only ___ event-loop threads for 200 ms each, which caps it at ___ req/s.
-5. Moving the sleep to `boundedElastic` recovers only part of the throughput, because that is still a pool of 10 × cores threads: its ceiling is ___ / 0.2 s, below the 750 req/s that non-blocking code reaches.
+1. With platform threads the 20-thread pool is the bottleneck: 20 / 0.2 s = 100 req/s, and we measured 99.2 req/s — within 1 % of the ceiling, the gap is request overhead.
+2. Because 150 clients share 20 workers, 130 requests always wait in Tomcat's queue, so L = λ·W gives W = 150 / 100 = 1.5 s — the measured p50 is 1.61 s, not 200 ms.
+3. Virtual threads remove the 20-thread cap, so all 150 requests sleep at once: 150 / 0.2 = 750 req/s is the ceiling and we measured 694 req/s with p50 202 ms, i.e. almost pure delay.
+4. `Mono.delay` needs no thread at all while it waits, so it behaves like virtual threads (702 req/s, p50 201 ms); `/blocking` holds one of only 4 event-loop threads for 200 ms, so 4 / 0.2 = 20 req/s, and we measured 19.9.
+5. `boundedElastic` recovers only part of it, because it is still a pool — 10 × 4 cores = 40 threads → 40 / 0.2 = 200 req/s (measured 191.9; p50 800 ms ≈ 150 / 191.9 req/s — the queueing L = λ·W predicts), far below the 750 req/s of code that does not block.
 
-_Surprises:_ fill in anything that did not match (e.g. errors from `ulimit -n`, or the client machine itself being the limit).
+_Surprises:_
+- VT and `Mono.delay` reached ~700, not 750 req/s. A finite run of 2000 requests at c = 150 is about 13.3 "waves" of 200 ms plus ramp-up/ramp-down and connection setup, so ~2.85 s instead of 2.67 s — the steady-state rate is close to 750.
+- `/blocking` had a p99 of **99.5 s** although p50 was 2.8 s. Each connection is pinned to one event-loop thread, so the load is not shared evenly: about 80 requests landed on a loop that was already deeply backlogged and waited for everything queued before them. A blocked event loop does not just cut throughput, it makes the tail unbounded.
+- Tests on CI: 12 of 13 pass. The one error is the existing lab 12 `BookPostgresIntegrationTest` — Testcontainers could not find Docker on the runner; it is unrelated to lab 13.
 
 ## Choice for the catalogue
 
